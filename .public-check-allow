@@ -1,0 +1,3 @@
+# public-check allowlist: matches of these ERE patterns are not leaks (generic, safe to publish)
+[a-z-]+@ubuntu\.com
+[a-z-]+@leleat-on-github

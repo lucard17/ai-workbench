@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Claude Code hook: name the Zellij tab after the Claude conversation (/rename name) and show its status in front:
+"🔨 name" — working (a turn is running), "✋ name" — REALLY waiting for the user, "💤 name" — idle (the turn has ended); default marks — below, custom ones — in ~/.config/claude-tab-status.conf. 28.11:
+previously Claude itself set the dots via the terminal title — the title is disabled for us (CLAUDE_CODE_DISABLE_TERMINAL_TITLE).
+🔨 — UserPromptSubmit and PostToolUse (a turn started by a session message lights up on the first tool); cleared by Stop.
+
+Wired in ~/.claude/settings.json for SessionStart, UserPromptSubmit, Stop (name), and for the mark: Notification
+(permission_prompt, elicitation_dialog) and PreToolUse AskUserQuestion set «✋ <name>» + one desktop notification
+with the session name; UserPromptSubmit, PostToolUse and Stop clear it. idle_prompt («waiting for your input» after 60 s
+of silence) is NOT a mark: a finished turn is not a question (decided 22.11). Claude's own notifications are
+off (preferredNotifChannel=notifications_disabled) — this hook sends the only one. `aiw save` strips the mark.
+Click on the notification (the «Go to» button or the body; texts — in CONF) brings the session to the screen: the desktop-entry hint makes GNOME
+raise Ghostty (FocusApp over D-Bus is not allowed to scripts), and a detached waiter (`--on-click`) switches zellij to
+this pane (`focus-pane-id`). Answered before the click — the waiter is killed, a stale notification leads nowhere.
+PostToolUse fires on every tool call: without a mark (state file $XDG_RUNTIME_DIR/claude-tab-mark/<pane>) it returns
+before touching zellij.
+Does nothing outside Zellij, for unnamed conversations (incl. Claude's auto "derived" names), or when the tab already has the name.
+Never fails the hook: any error → silent exit 0. Guide: terminal/README.md in the ai-workbench repo
+"""
+import glob, json, os, shutil, signal, subprocess, sys
+
+ZELLIJ = os.environ.get("ZELLIJ_BIN") or shutil.which("zellij") or os.path.expanduser("~/.local/bin/zellij")
+NOTIFY = os.environ.get("NOTIFY_BIN", "notify-send")
+CONF = os.path.expanduser(os.environ.get("TAB_STATUS_CONF", "~/.config/claude-tab-status.conf"))
+DEFAULT = {"work": "🔨", "wait": "✋", "idle": "💤"}
+TEXT = {"waiting": "waiting for you", "permission": "permission", "question": "question", "go": "Go to"}   # defaults (28.11); custom ones — in CONF
+
+
+def marks():
+    """Marks from CONF (`work = ♻️`, lines with # are comments); no file or key — defaults. With a trailing space."""
+    m = dict(DEFAULT, **TEXT)
+    try:
+        for line in open(CONF, encoding="utf-8"):
+            k, sep, v = line.partition("=")
+            if sep and not k.strip().startswith("#") and k.strip() in m:
+                m[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return {k: (v + " " if v and k in DEFAULT else v) for k, v in m.items()}
+
+
+M = marks()
+MARK, WORK, IDLE = M["wait"], M["work"], M["idle"]
+WAIT_TYPES = {"permission_prompt", "elicitation_dialog"}
+STATE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "claude-tab-mark")
+
+def real_session():
+    """Zellij session name via its server (ancestor `zellij --server <socket>` → session-metadata.kdl). ZELLIJ_SESSION_NAME
+    in the environment is the name at pane launch time: if the window was renamed, `zellij action` targets a nonexistent
+    session and silently does nothing (window renamed — ✋ never showed up on the session, 28.11)."""
+    pid = os.getpid()
+    for _ in range(30):
+        try:
+            argv = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+            ppid = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+        if len(argv) > 2 and argv[0].endswith(b"zellij") and argv[1] == b"--server":
+            meta = os.path.expanduser("~/.cache/zellij/contract_version_1/session_info/"
+                                      + os.path.basename(argv[2].decode()) + "/session-metadata.kdl")
+            try:
+                for line in open(meta):
+                    line = line.strip()
+                    if line.startswith('name "') and line.endswith('"'):
+                        return line[6:-1]
+            except OSError:
+                return None
+            return None
+        if pid <= 1:
+            return None
+        pid = ppid
+    return None
+
+
+def main():
+    real = real_session()
+    if real:
+        os.environ["ZELLIJ_SESSION_NAME"] = real     # both for zellij action and for the detached click waiter
+    pane = os.environ.get("ZELLIJ_PANE_ID")
+    if not pane or not os.environ.get("ZELLIJ"):
+        return
+    try:
+        ev = json.load(sys.stdin)
+    except ValueError:
+        return
+    sid, kind = ev.get("session_id"), ev.get("hook_event_name")
+    flag = os.path.join(STATE, pane)                 # ✋: pid of the click waiter
+    stf = flag + ".st"                               # what the tab shows now: wait | work | (empty)
+    why = ""
+    if kind == "Notification":
+        if ev.get("notification_type") not in WAIT_TYPES:
+            return                                   # idle_prompt and the rest — not a wait for the user
+        want_st, why = "wait", M["permission"] if ev.get("notification_type") == "permission_prompt" else M["question"]
+    elif kind == "PreToolUse":
+        if ev.get("tool_name") != "AskUserQuestion":
+            return
+        want_st, why = "wait", M["question"]
+    elif kind in ("PostToolUse", "UserPromptSubmit"):
+        want_st = "work"
+    else:                                            # Stop, SessionStart and the rest — idle
+        want_st = ""
+    try:
+        cur_st = open(stf).read().strip()
+    except OSError:
+        cur_st = None
+    if kind == "PostToolUse" and cur_st == "work":
+        return                                       # cheap path: on every tool call, already 🔨 — don't touch zellij
+    mark = want_st == "wait"
+    name = None
+    for f in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
+        try:
+            d = json.load(open(f))
+        except (OSError, ValueError):
+            continue
+        # only names the user gave (/rename, -n); Claude's auto names like "proj-4c" are nameSource=derived
+        if d.get("sessionId") == sid and d.get("name") and d.get("nameSource") == "user":
+            name = d["name"]
+            break
+    if not name:
+        return
+    out = subprocess.run([ZELLIJ, "action", "list-panes", "-a", "-j"],
+                         capture_output=True, text=True, timeout=5).stdout
+    want = {"wait": MARK, "work": WORK}.get(want_st, IDLE) + name
+    for p in json.loads(out):
+        if not p.get("is_plugin") and str(p.get("id")) == pane:
+            if p.get("tab_name") != want:
+                subprocess.run([ZELLIJ, "action", "rename-tab-by-id", str(p["tab_id"]), want],
+                               capture_output=True, timeout=5)
+            break
+    os.makedirs(STATE, exist_ok=True)
+    open(stf, "w").write(want_st)
+    if mark:
+        if not os.path.exists(flag):                 # one notification per wait, not per repeat
+            w = subprocess.Popen([sys.executable, os.path.realpath(__file__), "--on-click", pane, f"{MARK}{name}", f"{M['waiting']}: {why}"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            open(flag, "w").write(str(w.pid))
+    elif os.path.exists(flag):
+        try:
+            os.killpg(int(open(flag).read().strip() or 0), signal.SIGTERM)   # the answer arrived — a click is no longer needed
+        except (ValueError, OSError):
+            pass
+        os.remove(flag)
+
+
+def notify_wait(title, body):
+    """Notification with a "Go to" action straight over D-Bus (Gio): notify-send 0.8.8 on GNOME 50 sends without actions
+    ("Actions are not supported", though the server advertises them, 22.11). Waits for a click or dismissal → 'default' | ''."""
+    if os.environ.get("NOTIFY_BIN"):                       # test: a stub notify prints 'default' on click
+        return subprocess.run([NOTIFY, "-A", "default=" + M["go"], title, body], capture_output=True, text=True).stdout.strip()
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    hints = {"desktop-entry": GLib.Variant("s", "com.mitchellh.ghostty"), "urgency": GLib.Variant("y", 1)}
+    nid = bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                        "Notify", GLib.Variant("(susssasa{sv}i)", ("Claude Code", 0, "", title, body, ["default", M["go"]], hints, -1)),
+                        GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, -1, None).unpack()[0]
+    loop, got = GLib.MainLoop(), [""]
+    def sig(_c, _s, _p, _i, name, params):
+        v = params.unpack()
+        if v[0] != nid: return
+        if name == "ActionInvoked": got[0] = v[1]
+        loop.quit()
+    for n in ("ActionInvoked", "NotificationClosed"):
+        bus.signal_subscribe("org.freedesktop.Notifications", "org.freedesktop.Notifications", n,
+                             "/org/freedesktop/Notifications", None, Gio.DBusSignalFlags.NONE, sig)
+    loop.run()
+    return got[0]
+
+
+def on_click(pane, title, body):
+    """Waits for a click on the notification; on click — zellij to the session's pane (GNOME raises the Ghostty window via desktop-entry)."""
+    act = notify_wait(title, body)
+    z = None
+    if act == "default":
+        # focus-pane-id doesn't switch tabs ("already focused" inside one's own tab, 22.11) — first go-to-tab
+        # by position at click time (tab_position starts at 0, go-to-tab at 1), then the pane
+        panes = json.loads(subprocess.run([ZELLIJ, "action", "list-panes", "-a", "-j"], capture_output=True, text=True, timeout=5).stdout or "[]")
+        pos = next((x.get("tab_position") for x in panes if not x.get("is_plugin") and str(x.get("id")) == pane), None)
+        if pos is not None:
+            subprocess.run([ZELLIJ, "action", "go-to-tab", str(pos + 1)], capture_output=True, timeout=5)
+        z = subprocess.run([ZELLIJ, "action", "focus-pane-id", f"terminal_{pane}"], capture_output=True, text=True, timeout=5)
+    with open(STATE + ".log", "a") as f:   # debugging "clicked — led nowhere": what the notification and zellij returned
+        f.write(f"{__import__('time').strftime('%H:%M:%S')} {title} pane={pane} action={act!r}"
+                f" zellij={z.returncode if z else '-'}:{(z.stderr.strip()[:80] if z else '')!r}\n")
+
+
+try:
+    if sys.argv[1:2] == ["--on-click"]:
+        on_click(*sys.argv[2:5])
+    else:
+        main()
+except Exception:
+    pass

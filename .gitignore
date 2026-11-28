@@ -1,0 +1,8 @@
+__pycache__/
+nginx/projects.d/*.conf
+nginx/html/index.html
+
+# private parts live in ../workbench-private (symlinks keep old paths working)
+/nginx
+/chat-tunnel
+/browser-router

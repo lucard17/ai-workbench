@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# public-check — nothing personal goes into this public repo. Looks for the patterns of a personal denylist
+# (~/.config/workbench/denylist, ERE, case-insensitive, one per line, # — comment; outside git) plus generic leaks
+# (private IPv4, e-mail addresses, /home/<you>).
+#   aiw public-check            tracked files of the working tree
+#   aiw public-check --staged   what is staged (the pre-commit hook)
+#   aiw public-check --history  every commit (before publishing)
+# Exit 0 — clean, 1 — found (printed as file:line), 2 — no denylist.
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)" || exit 2
+deny="${PUBLIC_CHECK_DENYLIST:-${XDG_CONFIG_HOME:-$HOME/.config}/workbench/denylist}"
+pat=$(mktemp); trap 'rm -f "$pat"' EXIT
+if [ -r "$deny" ]; then grep -vE '^\s*(#|$)' "$deny" > "$pat"; else echo "public-check: no denylist at $deny — generic checks only" >&2; fi
+# generic: private IPv4 (10/8, 172.16/12, 192.168/16), e-mail, the current home directory
+printf '%s\n' '\b(10\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\b' \
+  '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' "$HOME/" >> "$pat"
+self='^(lib/aiw-public-check|\.githooks/pre-commit)$'   # the checker itself names the patterns
+mode="${1:-}"
+case "$mode" in
+  --staged)  files=$(git diff --cached --name-only --diff-filter=ACMR | grep -vE "$self")
+             out=$(for f in $files; do git show ":$f" | grep -nIiEf "$pat" | sed "s|^|$f:|"; done) ;;
+  --history) out=$(git log -p --all --format='commit %h' | grep -nIiEf "$pat" | grep -v '^[0-9]*:commit ' ) ;;
+  "")        out=$(git ls-files -z | grep -zvE "$self" | xargs -0 grep -nIiEf "$pat" 2>/dev/null) ;;
+  *)         sed -n '2,9p' "$0"; exit 2 ;;
+esac
+allow=.public-check-allow   # in the repo: generic false positives (an extension id looks like an e-mail)
+[ -n "$out" ] && [ -r "$allow" ] && out=$(echo "$out" | while IFS= read -r l; do
+  m=$(echo "$l" | grep -oiEf "$pat" | grep -viEf <(grep -vE '^\s*(#|$)' "$allow")); [ -n "$m" ] && echo "$l"; done)
+[ -z "$out" ] && { echo "public-check: clean"; exit 0; }
+echo "$out" | cut -c1-200
+echo "public-check: found $(echo "$out" | wc -l) line(s) — remove them or move to ~/.config" >&2
+exit 1

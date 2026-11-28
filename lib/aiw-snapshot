@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""aiw save / show / restore (was `cws`) — save and restore the whole Zellij + Claude Code workspace.
+
+  aiw save              snapshot: every live Zellij session, its tabs in order, and the
+                        Claude conversation running in each pane (id, name, folder, flags)
+  aiw show [FILE]       print the latest snapshot (or FILE) as a readable list
+  aiw restore [FILE]    reopen every session from the snapshot in its own Ghostty window:
+                        same session names, same tab names and order, each Claude pane
+                        resumes its conversation (`claude … -r <id>` in an interactive bash,
+                        so your shell aliases and wrappers apply)
+  aiw restore NAME…     only these Zellij sessions (e.g. `aiw restore work notes`; alias: restore work)
+  aiw restore -n        dry run: print what would be opened, generate layouts, open nothing
+                        background sessions (claude --bg, key "bg") are resumed after the tabs
+                        via `agent-tab bg --resume <id> --name <name>` (optional, CWS_AGENT_TAB)
+
+Snapshots: ~/.local/state/ai-workbench/snapshots/  (latest.json + timestamped history, last 200).
+Auto-save: systemd user timer aiw-save.timer (every 2 min). An empty snapshot (e.g. right
+after a reboot, before anything is opened) never overwrites latest.json.
+Guide: terminal/README.md in the ai-workbench repo, section "aiw save / restore".
+"""
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+ZELLIJ = os.environ.get("ZELLIJ_BIN") or shutil.which("zellij") or os.path.expanduser("~/.local/bin/zellij")
+STATE = os.path.expanduser("~/.local/state/ai-workbench/snapshots")
+_OLD_STATE = os.path.expanduser("~/.local/state/workbench/cws")   # before 28.11 (cws): migrated once
+if not os.path.exists(STATE) and os.path.isdir(_OLD_STATE):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    os.rename(_OLD_STATE, STATE)
+SESSION_INFO = os.path.expanduser("~/.cache/zellij/contract_version_1/session_info")
+CLAUDE_SESSIONS = os.path.expanduser("~/.claude/sessions")
+# background sessions (claude --bg): they have no pane; agent-tab raises them (external tool, path — CWS_AGENT_TAB); without it they are skipped
+AGENT_TAB = os.path.expanduser(os.environ.get("CWS_AGENT_TAB") or shutil.which("agent-tab") or "agent-tab")
+CLAUDE_CANDIDATES = [os.path.expanduser("~/.local/share/mise/installs/node/lts/bin/claude"),
+                     os.path.expanduser("~/.local/bin/claude")]
+KEEP = 200
+# flags that select the conversation; dropped from saved args, replaced by -r <id>
+CONV_FLAGS_WITH_VALUE = {"-r", "--resume", "-n", "--name", "--session-id"}
+CONV_FLAGS_BARE = {"-c", "--continue"}
+
+
+def run(args):
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def live_sessions():
+    out = run([ZELLIJ, "list-sessions", "-n"]).stdout
+    names = []
+    for line in out.splitlines():
+        if "EXITED" in line or not line.strip():
+            continue
+        names.append(line.split()[0])
+    return names
+
+
+def session_name_by_socket(sock_hash):
+    meta = os.path.join(SESSION_INFO, sock_hash, "session-metadata.kdl")
+    try:
+        with open(meta) as f:
+            for line in f:
+                m = re.match(r'\s*name "(.*)"\s*$', line)
+                if m:
+                    return m.group(1)
+    except OSError:
+        pass
+    return None
+
+
+def zellij_session_of(pid):
+    """Walk parents up to `zellij --server <socket>`; return the session name."""
+    seen = 0
+    while pid > 1 and seen < 30:
+        seen += 1
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")
+            with open(f"/proc/{pid}/stat") as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except OSError:
+            return None
+        if len(argv) > 2 and argv[0].endswith(b"zellij") and argv[1] == b"--server":
+            return session_name_by_socket(os.path.basename(argv[2].decode()))
+        pid = ppid
+    return None
+
+
+def proc_env(pid):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            pairs = f.read().split(b"\0")
+    except OSError:
+        return {}
+    env = {}
+    for p in pairs:
+        if b"=" in p:
+            k, v = p.split(b"=", 1)
+            env[k.decode(errors="ignore")] = v.decode(errors="ignore")
+    return env
+
+
+def proc_args(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            argv = [a.decode(errors="ignore") for a in f.read().split(b"\0") if a]
+    except OSError:
+        return []
+    keep, skip = [], False
+    for a in argv[1:]:
+        if skip:
+            skip = False
+            continue
+        if a in CONV_FLAGS_WITH_VALUE:
+            skip = True
+            continue
+        if a in CONV_FLAGS_BARE or any(a.startswith(f + "=") for f in CONV_FLAGS_WITH_VALUE):
+            continue
+        if a == "--dangerously-skip-permissions":
+            continue  # a permission mode is the user's own choice: their `claude` alias/wrapper adds it on restore
+        keep.append(a)
+    return keep
+
+
+def claude_conversations():
+    """(session_name, pane_id) -> conversation info, for live interactive Claude processes."""
+    found = {}
+    for f in glob.glob(os.path.join(CLAUDE_SESSIONS, "*.json")):
+        try:
+            with open(f) as fh:
+                info = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        pid = info.get("pid")
+        if not pid or info.get("kind") != "interactive" or not os.path.exists(f"/proc/{pid}"):
+            continue
+        pane = proc_env(pid).get("ZELLIJ_PANE_ID")
+        sess = zellij_session_of(pid)
+        if pane is None or sess is None:
+            continue
+        found[(sess, int(pane))] = {
+            "session_id": info.get("sessionId"),
+            "name": info.get("name") if info.get("nameSource") == "user" else None,
+            "cwd": info.get("cwd"),
+            "args": proc_args(pid),
+        }
+    return found
+
+
+def claude_agents():
+    """`claude agents --json` → list; failure or timeout → None (not to be confused with "no background sessions")."""
+    try:
+        # the systemd timer runs without the shell PATH (mise) — also look for claude at known locations
+        exe = shutil.which("claude") or next((c for c in CLAUDE_CANDIDATES if os.access(c, os.X_OK)), "claude")
+        r = subprocess.run([exe, "agents", "--json"], capture_output=True, text=True, timeout=30)
+        return json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def agent_of(session_id):
+    """--agent <role> from the live session process command line (the agent field in claude agents --json is empty)."""
+    for f in glob.glob(os.path.join(CLAUDE_SESSIONS, "*.json")):
+        try:
+            with open(f) as fh:
+                info = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if info.get("sessionId") != session_id or not info.get("pid"):
+            continue
+        try:
+            with open(f"/proc/{info['pid']}/cmdline", "rb") as fh:
+                argv = [a.decode(errors="ignore") for a in fh.read().split(b"\0")]
+        except OSError:
+            return None
+        for i, a in enumerate(argv):
+            if a == "--agent" and i + 1 < len(argv):
+                return argv[i + 1]
+            if a.startswith("--agent="):
+                return a.split("=", 1)[1]
+    return None
+
+
+def bg_sessions(agents):
+    """Live background sessions: kind=background and status≠null (null — an entry without a process)."""
+    return [{"name": a.get("name"), "session_id": a["sessionId"], "cwd": a.get("cwd"),
+             "agent": a.get("agent") or agent_of(a["sessionId"])}
+            for a in agents or [] if a.get("kind") == "background" and a.get("status") is not None and a.get("sessionId")]
+
+
+def snapshot():
+    convs = claude_conversations()
+    sessions = []
+    for sess in live_sessions():
+        out = run([ZELLIJ, "-s", sess, "action", "list-panes", "-a", "-j"]).stdout
+        try:
+            panes = json.loads(out)
+        except ValueError:
+            continue
+        tabs = {}
+        for p in panes:
+            if p.get("is_plugin") or p.get("is_floating"):
+                continue
+            t = tabs.setdefault(p["tab_position"], {"name": p.get("tab_name") or "", "panes": []})
+            conv = convs.get((sess, p["id"]))
+            t["panes"].append({"claude": conv} if conv else {"shell": True})
+        if tabs:
+            sessions.append({"name": sess, "tabs": [tabs[k] for k in sorted(tabs)]})
+    snap = {"saved_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "sessions": sessions}
+    agents = claude_agents()
+    if agents is not None:
+        snap["bg"] = bg_sessions(agents)
+    else:   # couldn't tell — keep the previous list: the 2-min snapshot would otherwise overwrite it
+        try:
+            snap["bg"] = load(None)[0].get("bg", [])
+        except (OSError, ValueError):
+            pass
+    return snap
+
+
+BOOT_GRACE = 1800
+
+
+def boot_fresh():
+    """True — less than BOOT_GRACE s since boot and latest.json was taken before it."""
+    try:
+        with open("/proc/uptime") as f:
+            up = float(f.read().split()[0])
+        if up >= BOOT_GRACE:
+            return False
+        saved = time.mktime(time.strptime(load(None)[0]["saved_at"], "%Y-%m-%dT%H:%M:%S"))
+        return saved < time.time() - up
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def cmd_save(quiet=False):
+    snap = snapshot()
+    os.makedirs(STATE, exist_ok=True)
+    n_conv = sum(1 for s in snap["sessions"] for t in s["tabs"] for p in t["panes"] if "claude" in p)
+    if not snap["sessions"]:
+        if not quiet:
+            print("aiw save: no live Zellij sessions — latest.json left as is")
+        return
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    hist = os.path.join(STATE, f"{stamp}.json")
+    with open(hist, "w") as f:
+        json.dump(snap, f, ensure_ascii=False, indent=1)
+    # After a reboot, for the first BOOT_GRACE s the timer (-q) does not replace a latest.json taken BEFORE the
+    # reboot: otherwise a window opened before `aiw restore` would overwrite the previous tabs and background
+    # sessions. History is always written; a manual `aiw save` replaces immediately.
+    if quiet and boot_fresh():
+        return
+    tmp = os.path.join(STATE, "latest.json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(snap, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, os.path.join(STATE, "latest.json"))
+    for old in sorted(glob.glob(os.path.join(STATE, "2*.json")))[:-KEEP]:
+        os.remove(old)
+    if not quiet:
+        print(f"aiw save: saved {len(snap['sessions'])} sessions, {n_conv} Claude conversations, "
+              f"{len(snap.get('bg', []))} background → {hist}")
+
+
+def load(path):
+    path = path or os.path.join(STATE, "latest.json")
+    with open(path) as f:
+        return json.load(f), path
+
+
+def status_marks():
+    """Status marks: the previous ones plus custom ones from ~/.config/claude-tab-status.conf (the user edits it themselves, 28.11)."""
+    out = ["✋ ", "♻️ ", "⏳ ", "💤 ", "● "]
+    try:
+        for line in open(os.path.expanduser(os.environ.get("TAB_STATUS_CONF", "~/.config/claude-tab-status.conf")),
+                         encoding="utf-8"):
+            k, sep, v = line.partition("=")
+            if sep and not k.strip().startswith("#") and v.strip():
+                out.append(v.strip() + " ")
+    except OSError:
+        pass
+    return out
+
+
+def tab_label(tab):
+    name = tab["name"] or ""
+    for m in status_marks():   # status (aiw tab-hook) — not part of the name
+        name = name.removeprefix(m)
+    if re.fullmatch(r"Tab #\d+", name or ""):
+        for p in tab["panes"]:
+            if p.get("claude", {}).get("name"):
+                return p["claude"]["name"]
+    return name
+
+
+def cmd_show(path):
+    snap, path = load(path)
+    print(f"snapshot {snap['saved_at']}  ({path})")
+    for s in snap["sessions"]:
+        print(f"\n[{s['name']}]")
+        for i, t in enumerate(s["tabs"], 1):
+            parts = []
+            for p in t["panes"]:
+                c = p.get("claude")
+                parts.append(f"claude {c.get('name') or c['session_id'][:8]} @ {c['cwd']}" if c else "shell")
+            print(f"  {i:2}. {tab_label(t):24} " + " | ".join(parts))
+    if snap.get("bg"):
+        print("\n[background]")
+        for b in snap["bg"]:
+            print(f"  {b['name'] or '?':32} {b['session_id'][:8]} @ {b['cwd']}" + (f"  --agent {b['agent']}" if b.get("agent") else ""))
+
+
+RECIPES = os.path.expanduser(os.environ.get("AIW_RECIPES", ""))   # return-recipe directory; empty — without them
+
+
+def recipe(name):
+    """Session return recipe (optional; $AIW_RECIPES/<name>.json, version 1): {cwd, agent, args, session_id, updated}."""
+    if not RECIPES or not name or "/" in name:
+        return None
+    try:
+        with open(os.path.join(RECIPES, name + ".json")) as f:
+            r = json.load(f)
+        return r if r.get("version") == 1 and r.get("kind", "interactive") == "interactive" else None
+    except (OSError, ValueError):
+        return None
+
+
+def apply_recipes(sess, saved_at):
+    """Location (window, tab) — from the snapshot, what to launch with — from the recipe if there is one: folder, role, flags.
+    Conversation — the fresher of the two: the recipe is written on every session start (and after /clear), the snapshot — once every 2 min."""
+    try:
+        snap_t = time.mktime(time.strptime(saved_at, "%Y-%m-%dT%H:%M:%S"))
+    except (TypeError, ValueError):
+        snap_t = 0
+    for t in sess["tabs"]:
+        for p in t["panes"]:
+            c = p.get("claude")
+            r = recipe(c.get("name")) if c else None
+            if not r:
+                continue
+            args = [a for a in r.get("args") or [] if a != "--dangerously-skip-permissions"]
+            if r.get("agent"):
+                args += ["--agent", r["agent"]]
+            new = dict(c, cwd=r.get("cwd") or c["cwd"], args=args, recipe=True)
+            try:
+                rec_t = time.mktime(time.strptime(r.get("updated", "")[:19], "%Y-%m-%dT%H:%M:%S"))
+            except ValueError:
+                rec_t = 0
+            if r.get("session_id") and rec_t > snap_t:
+                new["session_id"] = r["session_id"]
+            p["claude"] = new
+
+
+def kdl(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def pane_kdl(p, indent):
+    c = p.get("claude")
+    if not c:
+        return f"{indent}pane\n"
+    inner = " ".join(shlex.quote(a) for a in c["args"])
+    script = (f"cd {shlex.quote(c['cwd'])} && claude "
+              f"{inner} -r {shlex.quote(c['session_id'])}; exec bash")
+    return (f"{indent}pane command=\"bash\" cwd={kdl(c['cwd'])} {{\n"
+            f"{indent}    args \"-ic\" {kdl(script)}\n"
+            f"{indent}}}\n")
+
+
+BARS_TOP = ('        pane size=1 borderless=true {\n'
+            '            plugin location="zellij:bars" { role "tab-bar"; }\n        }\n')
+BARS_BOTTOM = ('        pane size=1 borderless=true {\n'
+               '            plugin location="zellij:bars" { role "status-bar"; }\n        }\n')
+
+
+def layout_for(sess):
+    out = ["layout {\n", "    default_tab_template {\n", BARS_TOP, "        children\n", BARS_BOTTOM, "    }\n"]
+    for t in sess["tabs"]:
+        focus = ""
+        if len(t["panes"]) == 1:
+            out.append(f"    tab name={kdl(tab_label(t))}{focus} {{\n")
+            out.append(pane_kdl(t["panes"][0], "        "))
+        else:
+            out.append(f"    tab name={kdl(tab_label(t))}{focus} split_direction=\"vertical\" {{\n")
+            for p in t["panes"]:
+                out.append(pane_kdl(p, "        "))
+        out.append("    }\n")
+    out.append("}\n")
+    return "".join(out)
+
+
+def clean_env():
+    """Environment without Claude's service variables: `aiw restore` launched from a Claude session would otherwise
+    pass them to the new windows, and there claude considers itself a child session — "Transcript saving is off — inherited
+    CLAUDE_CODE_CHILD_SESSION marker" — the conversation is not saved (28.11)."""
+    # Base — the graphical session environment (the systemd --user manager; GNOME puts WAYLAND_DISPLAY, DBUS, etc. there),
+    # like a window opened from the menu: otherwise windows also inherit whatever the launching shell had — so on 28.11
+    # one session's variables (PLAN_DB, empty PLAN_URL) leaked into the zellij windows and the tool in them broke.
+    try:
+        out = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, text=True, timeout=5).stdout
+        base = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+    except (OSError, subprocess.TimeoutExpired):
+        base = {}
+    if not base.get("WAYLAND_DISPLAY") and not base.get("DISPLAY"):
+        base = dict(os.environ)       # no graphics in the manager — old behavior beats a window without a display
+    return {k: v for k, v in base.items() if not (k == "CLAUDECODE" or k.startswith("CLAUDE_CODE_") or k in ("CLAUDE_PID", "CLAUDE_EFFORT"))}
+
+
+def drop_live_conversations(sess, live_convs):
+    """Remove from the layout panes whose conversation is already running elsewhere: otherwise `claude -r` would raise
+    a second copy of the same session (that's how the workbench's own tab ends up in one window's snapshot). Empty tabs go too."""
+    tabs = []
+    for t in sess["tabs"]:
+        panes = []
+        for p in t["panes"]:
+            c = p.get("claude")
+            if c and (c.get("session_id") in live_convs or (c.get("name") and c.get("name") in live_convs)):
+                print(f"        − {c.get('name') or c['session_id'][:8]}: already running elsewhere")
+                continue
+            panes.append(p)
+        if panes:
+            tabs.append(dict(t, panes=panes))
+    return dict(sess, tabs=tabs)
+
+
+def cmd_restore(path, dry, only=None):
+    snap, path = load(path)
+    if only:
+        picked = [x for x in snap["sessions"] if x["name"] in only]
+        for n in only:
+            if any(x["name"] == n for x in picked):
+                continue
+            # not in latest (the timer already rewrote it while the window wasn't up yet) — take it from the freshest history snapshot
+            found = None
+            for f in sorted(glob.glob(os.path.join(STATE, "2*.json")), reverse=True) if path.endswith("latest.json") else []:
+                try:
+                    with open(f) as fh:
+                        old = json.load(fh)
+                except (OSError, ValueError):
+                    continue
+                found = next((x for x in old["sessions"] if x["name"] == n), None)
+                if found:
+                    found = dict(found, _saved_at=old["saved_at"])
+                    print(f"  ←     {n}: from history snapshot {old['saved_at']}")
+                    break
+            if found:
+                picked.append(found)
+            else:
+                print(f"  ?     {n}: no such Zellij session in the snapshots (available: {', '.join(sorted(x['name'] for x in snap['sessions']))})")
+        snap = dict(snap, sessions=picked)
+    agents = claude_agents() or []
+    live_convs = {a.get("sessionId") for a in agents if a.get("status") is not None} | \
+                 {a.get("name") for a in agents if a.get("status") is not None and a.get("name")}
+    live = set(live_sessions())
+    exited = set(l.split()[0] for l in run([ZELLIJ, "list-sessions", "-n"]).stdout.splitlines()
+                 if "EXITED" in l)
+    lay_dir = os.path.join(STATE, "layouts")
+    os.makedirs(lay_dir, exist_ok=True)
+    print(f"restore from {snap['saved_at']} ({path})")
+    for s in snap["sessions"]:
+        name = s["name"]
+        n_conv = sum(1 for t in s["tabs"] for p in t["panes"] if "claude" in p)
+        if name in live:
+            print(f"  skip  {name}: already running (attach via Ctrl+G → o → w)")
+            continue
+        s = drop_live_conversations(s, live_convs)
+        apply_recipes(s, s.get("_saved_at") or snap["saved_at"])
+        if not s["tabs"]:
+            print(f"  skip  {name}: every conversation is already running")
+            continue
+        lay = os.path.join(lay_dir, f"{name}.kdl")
+        with open(lay, "w") as f:
+            f.write(layout_for(s))
+        print(f"  open  {name}: {len(s['tabs'])} tabs, {n_conv} Claude conversations  (layout {lay})")
+        if dry:
+            continue
+        if name in exited:
+            run([ZELLIJ, "delete-session", name])
+        # env: Claude sets no pane title → the window title is just the session name
+        subprocess.Popen(["ghostty", "-e", "/usr/bin/env", "CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1",
+                          ZELLIJ, "-n", lay, "-s", name], env=clean_env(),
+                         start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1.5)
+    if not only:   # background sessions — only on a full restore
+        restore_bg(snap.get("bg") or [], dry)
+
+
+def restore_bg(bg, dry):
+    """Background sessions — after the tabs: `agent-tab bg --resume <id> --name <name>` (external tool, CWS_AGENT_TAB)."""
+    if not bg:
+        return
+    agents = claude_agents() or []
+    live = {a.get("sessionId") for a in agents if a.get("status") is not None}
+    for b in bg:
+        sid, name = b["session_id"], b.get("name") or ""
+        if sid in live:
+            print(f"  skip  bg {name}: already running")
+            continue
+        cmd = [AGENT_TAB, "bg", "--resume", sid] + (["--name", name] if name else [])
+        print(f"  bg    {name} {sid[:8]} @ {b.get('cwd')}: {' '.join(shlex.quote(c) for c in cmd)}")
+        if dry:
+            continue
+        if not shutil.which(AGENT_TAB):
+            print(f"        ✗ {AGENT_TAB} not found — background session not raised (path — CWS_AGENT_TAB)")
+            continue
+        r = subprocess.run(cmd, capture_output=True, text=True, env=clean_env())
+        if r.returncode != 0:
+            print(f"        ✗ agent-tab returned {r.returncode}: {(r.stderr or r.stdout).strip()[:200]}")
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    cmd, rest = a[0], a[1:]
+    if cmd == "save":
+        cmd_save(quiet="-q" in rest)
+    elif cmd == "show":
+        cmd_show(next((x for x in rest if not x.startswith("-")), None))
+    elif cmd == "restore":
+        args = [x for x in rest if not x.startswith("-")]
+        files = [x for x in args if x.endswith(".json") or os.sep in x]
+        names = [x for x in args if x not in files]
+        cmd_restore(files[0] if files else None, dry="-n" in rest, only=names or None)
+    else:
+        sys.exit(f"aiw: unknown command {cmd!r} (save | show | restore [-n])")
+
+
+if __name__ == "__main__":
+    main()

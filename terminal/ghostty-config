@@ -1,0 +1,24 @@
+# Ghostty config (16.11.2026). Guide: terminal/README.md in the ai-workbench repo
+# Every Ghostty window opens a fresh Zellij session (tabs/panes are Zellij's; Ghostty is just the window).
+command = /usr/bin/env CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 zellij
+font-size = 11
+theme = Dark Modern
+window-decoration = auto
+copy-on-select = clipboard
+confirm-close-surface = false
+
+# Ctrl+Shift+R: set this window's title by hand (overrides titles from Claude Code/Zellij; empty input = back to automatic)
+keybind = ctrl+shift+r=prompt_surface_title
+
+# Ctrl+Enter: do not toggle fullscreen (Ghostty default), pass the key to the program
+keybind = ctrl+enter=unbind
+
+# Russian layout: match copy/paste/Ctrl+C by physical key (Ghostty matches by produced character by default)
+keybind = ctrl+shift+key_c=copy_to_clipboard
+keybind = ctrl+shift+key_v=paste_from_clipboard
+keybind = ctrl+key_c=text:\x03
+keybind = ctrl+key_v=text:\x16
+keybind = ctrl+key_d=text:\x04
+
+# Always show the tab bar: otherwise, with a single tab there's nothing to grab to drag it to another window (23.11)
+window-show-tab-bar = always

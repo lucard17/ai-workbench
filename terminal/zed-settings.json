@@ -1,0 +1,19 @@
+// Zed settings (16.11.2026). Guide: terminal/README.md in the ai-workbench repo
+// Used as a lightweight file viewer next to the agents (not as the agent host).
+{
+  "project_panel": {
+    "dock": "left"
+  },
+  "base_keymap": "Zed",
+  "theme": {
+    "mode": "system",
+    "light": "One Light",
+    "dark": "One Dark"
+  },
+  "telemetry": { "diagnostics": false, "metrics": false },
+  "auto_update": true,
+  "ui_font_size": 15,
+  "buffer_font_size": 14,
+  "format_on_save": "off",
+  "git": { "inline_blame": { "enabled": false } }
+}

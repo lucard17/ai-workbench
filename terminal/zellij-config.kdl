@@ -1,0 +1,29 @@
+// Zellij config (16.11.2026). Guide: terminal/README.md in the ai-workbench repo
+// Preset "unlock-first": by default everything goes to the program (Claude Code, dsh...), Zellij
+// does not steal Ctrl+o / Ctrl+t / Ctrl+s etc. Ctrl+g unlocks, then a single key: t = tabs, p = panes,
+// s = scroll/search, r = resize, m = move, o = session, q = quit.
+keybinds preset="unlock-first" {
+    // Quick actions without unlocking (Alt does not collide with Claude Code's Alt+t / Alt+p)
+    locked {
+        bind "Alt 1" { GoToTab 1; }
+        bind "Alt 2" { GoToTab 2; }
+        bind "Alt 3" { GoToTab 3; }
+        bind "Alt 4" { GoToTab 4; }
+        bind "Alt 5" { GoToTab 5; }
+        bind "Alt 6" { GoToTab 6; }
+        bind "Alt 7" { GoToTab 7; }
+        bind "Alt 8" { GoToTab 8; }
+        bind "Alt 9" { GoToTab 9; }
+        bind "Alt Left" { GoToPreviousTab; }
+        bind "Alt Right" { GoToNextTab; }
+        bind "Alt n" { NewTab; }
+        bind "Alt f" { ToggleFloatingPanes; }
+    }
+}
+mouse_mode true
+copy_on_select true
+show_startup_tips false
+scroll_buffer_size 50000
+// "ansi" = built-in theme that uses the terminal palette, so Zellij follows Ghostty's theme automatically
+theme_dark "ansi"
+theme_light "nord"

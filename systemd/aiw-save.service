@@ -1,0 +1,6 @@
+[Unit]
+Description=aiw: snapshot Zellij tabs and Claude conversations (ai-workbench)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/aiw save -q

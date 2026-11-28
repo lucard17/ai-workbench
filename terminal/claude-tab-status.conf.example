@@ -1,0 +1,17 @@
+# Overrides for `aiw tab-hook`: status icons before the Zellij tab name and the notification texts.
+# Defaults live in the hook (shown commented out below). To change one, uncomment its line and edit the value after «=».
+# The hook adds the space after an icon itself; an empty icon means no icon. A change shows up at the session's next
+# event (message, tool call, end of turn) — nothing to restart.
+# Live file: ~/.config/claude-tab-status.conf — your personal config, outside git. No file or no line — the default.
+# Install: cp terminal/claude-tab-status.conf.example ~/.config/claude-tab-status.conf
+
+# icons: working / waiting for you / idle
+# work = 🔨
+# wait = ✋
+# idle = 💤
+
+# notification "✋ <session>: <waiting>: <permission|question>" with a <go> button
+# waiting = waiting for you
+# permission = permission
+# question = question
+# go = Go to

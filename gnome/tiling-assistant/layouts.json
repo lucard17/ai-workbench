@@ -1,0 +1,10 @@
+[
+    {
+        "_name": "3 columns",
+        "_items": [
+            { "rect": { "x": 0, "y": 0, "width": 0.3333, "height": 1 }, "appId": null, "loopType": null },
+            { "rect": { "x": 0.3333, "y": 0, "width": 0.3334, "height": 1 }, "appId": null, "loopType": null },
+            { "rect": { "x": 0.6667, "y": 0, "width": 0.3333, "height": 1 }, "appId": null, "loopType": null }
+        ]
+    }
+]

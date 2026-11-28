@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# aiw — ai-workbench: one command for the workstation of many Claude Code sessions.
+#
+#   aiw save                 snapshot every Zellij window, its tabs and the Claude conversation in each pane
+#   aiw show [FILE]          print the latest snapshot (or FILE)
+#   aiw restore [NAME…] [-n] reopen windows from the snapshot (all, or only these Zellij sessions; -n — dry run)
+#   aiw tab [NAME]           this Zellij tab ← the Claude conversation NAME (resume, or start a new one with that name);
+#                            no NAME — pick from Claude's list
+#   aiw tabs                 recent named conversations: last activity, name, folder
+#   aiw tab-hook             the Claude Code hook (tab name + 🔨/✋/💤 status); wired in ~/.claude/settings.json
+#   aiw public-check [--staged|--history]   nothing personal in this repo (see lib/aiw-public-check)
+#
+# Called as `restore` (a symlink named so) it is `aiw restore`; as `cws` — the old name, `cws save` = `aiw save`.
+# How Claude is started by `aiw tab`: $AIW_CLAUDE (default `claude`), e.g. AIW_CLAUDE="claude --model opus".
+# Guide: terminal/README.md.
+set -uo pipefail
+lib="$(cd "$(dirname "$(readlink -f "$0")")/../lib" && pwd)"
+case "$(basename "$0")" in
+  restore) set -- restore "$@" ;;
+esac
+cmd="${1:-help}"; [ $# -gt 0 ] && shift
+case "$cmd" in
+  save|show|restore) exec python3 "$lib/aiw-snapshot" "$cmd" "$@" ;;
+  tab|tabs)          . "$lib/aiw-tab.sh"; "aiw_$cmd" "$@" ;;
+  tab-hook)          exec python3 "$lib/aiw-tab-hook" "$@" ;;
+  public-check)      exec "$lib/aiw-public-check" "$@" ;;
+  help|-h|--help)    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *)                 echo "aiw: unknown command '$cmd' — aiw help" >&2; exit 2 ;;
+esac
