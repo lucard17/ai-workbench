@@ -5,10 +5,11 @@
 # Live file: ~/.config/claude-tab-status.conf — your personal config, outside git. No file or no line — the default.
 # Install: cp terminal/claude-tab-status.conf.example ~/.config/claude-tab-status.conf
 
-# icons: working / waiting for you / idle
+# icons: working / waiting for you / idle / waiting for someone else (aiw wait)
 # work = 🔨
 # wait = ✋
 # idle = 💤
+# other = ⏳
 
 # notification "✋ <session>: <waiting>: <permission|question>" with a <go> button
 # waiting = waiting for you

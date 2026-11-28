@@ -275,7 +275,7 @@ def load(path):
 
 def status_marks():
     """Status marks: the previous ones plus custom ones from ~/.config/claude-tab-status.conf (the user edits it themselves, 28.11)."""
-    out = ["✋ ", "♻️ ", "⏳ ", "💤 ", "● "]
+    out = ["🔨 ", "✋ ", "♻️ ", "⏳ ", "💤 ", "● "]
     try:
         for line in open(os.path.expanduser(os.environ.get("TAB_STATUS_CONF", "~/.config/claude-tab-status.conf")),
                          encoding="utf-8"):

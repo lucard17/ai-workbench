@@ -55,6 +55,22 @@ pid=$(cat "$T/run/claude-tab-mark/7"); kill -0 "$pid" 2>/dev/null; ok $? 0 "no c
 h '{"session_id":"S1","hook_event_name":"PostToolUse","tool_name":"AskUserQuestion"}'; sleep 0.3
 kill -0 "$pid" 2>/dev/null; ok $? 1 "answer — the waiting process is cleared"
 grep -q focus-pane-id "$T/zellij.calls"; ok $? 1 "no click — focus untouched"
+# ⏳ — waits for someone else (aiw wait): shown from the end of the declaring turn, cleared by anything that comes in
+w() { CLAUDE_CODE_SESSION_ID=S1 python3 "$here/aiw-tab-hook" --wait "$@" >/dev/null; }
+h '{"session_id":"S1","hook_event_name":"UserPromptSubmit"}'; w "devops: apply the firewall change"
+h '{"session_id":"S1","hook_event_name":"PostToolUse","tool_name":"Bash"}'; ok "$(tab)" "🔨 hash" "wait declared — the turn goes on with 🔨"
+h '{"session_id":"S1","hook_event_name":"Stop"}';                         ok "$(tab)" "⏳ hash" "end of the declaring turn — ⏳"
+python3 "$here/aiw-tab-hook" --waits | grep -q 'hash.*devops: apply the firewall change'; ok $? 0 "aiw waits lists who and what"
+h '{"session_id":"S1","hook_event_name":"UserPromptSubmit"}';             ok "$(tab)" "🔨 hash" "a message came in — ⏳ cleared, 🔨"
+python3 "$here/aiw-tab-hook" --waits | grep -q 'nobody waits'; ok $? 0 "cleared wait is gone from the list"
+w "l17: pick a variant"; h '{"session_id":"S1","hook_event_name":"Stop"}'; ok "$(tab)" "⏳ hash" "⏳ again"
+h '{"session_id":"S1","hook_event_name":"PostToolUse","tool_name":"Read"}'; ok "$(tab)" "🔨 hash" "a new turn's tool call (peer message) — cleared"
+w "x: y"; h '{"session_id":"S1","hook_event_name":"Stop"}'; h '{"session_id":"S1","hook_event_name":"Stop"}'
+ok "$(tab)" "💤 hash" "a whole text-only turn after ⏳ — cleared, 💤"
+w "x: y"; CLAUDE_CODE_SESSION_ID=S1 python3 "$here/aiw-tab-hook" --wait --clear >/dev/null; h '{"session_id":"S1","hook_event_name":"Stop"}'
+ok "$(tab)" "💤 hash" "aiw wait --clear — no ⏳"
+ZELLIJ_PANE_ID= CLAUDE_CODE_SESSION_ID=S1 python3 "$here/aiw-tab-hook" --wait "a: b" 2>/dev/null; ok $? 2 "outside a pane — code 2"
+
 # custom marks from the config: work = ⚙️, wait empty → no mark; aiw save strips even a custom mark
 printf 'work = ⚙️\n# idle = X\nwait =\nwaiting = ждёт тебя\nquestion = вопрос\n' > "$T/conf"; export TAB_STATUS_CONF="$T/conf"; : > "$T/notify.calls"
 h '{"session_id":"S1","hook_event_name":"Stop"}'; ok "$(tab)" "💤 hash" "config: idle not set (comment) — default"
@@ -69,5 +85,7 @@ assert m.tab_label({"name": "✋ hash", "panes": []}) == "hash"
 assert m.tab_label({"name": "hash", "panes": []}) == "hash"
 assert m.tab_label({"name": "♻️ hash", "panes": []}) == "hash"
 assert m.tab_label({"name": "⚙️ hash", "panes": []}) == "hash"
+assert m.tab_label({"name": "🔨 hash", "panes": []}) == "hash"
+assert m.tab_label({"name": "⏳ hash", "panes": []}) == "hash"
 P
 echo "tab-hook: pass=$pass fail=$fail"; [ "$fail" -eq 0 ]

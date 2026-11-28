@@ -123,6 +123,7 @@ Check: `aiw restore -n`; timer status — `systemctl --user list-timers aiw-save
 | `🔨 name` | working: a turn is running | your prompt (`UserPromptSubmit`) or any tool (`PostToolUse`); a turn started by another session's message lights up at the first tool |
 | `✋ name` | **«ждёт тебя» (waiting for you)**: a question with options or a permission dialog; plus one notification with a «Перейти» (Go to) button | `PreToolUse AskUserQuestion`, `Notification` permission_prompt and elicitation_dialog |
 | `💤 name` | idle: the turn has ended | `Stop`, `SessionStart` |
+| `⏳ name` | waits for **someone else** — another session or a person; `aiw waits` lists who waits for whom, what and how long | the session itself runs `aiw wait "<who>: <what>"` before ending its turn; shown from the end of that turn, cleared by itself when anything comes in (a message, a new turn); by hand — `aiw wait --clear` |
 
 Earlier Claude itself set the dots via the terminal title, but the title is disabled here (`CLAUDE_CODE_DISABLE_TERMINAL_TITLE`). What is on the tab now, the hook remembers in `$XDG_RUNTIME_DIR/claude-tab-mark/<pane>.st`: while 🔨 is lit, following tools don't touch Zellij. The hook finds the Zellij window by its actual server, not by `ZELLIJ_SESSION_NAME`, so a renamed window doesn't interfere. Regression test — `tests/tab-hook.test.sh`. `aiw save` does not write the icon into the snapshot.
 

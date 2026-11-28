@@ -17,12 +17,12 @@ before touching zellij.
 Does nothing outside Zellij, for unnamed conversations (incl. Claude's auto "derived" names), or when the tab already has the name.
 Never fails the hook: any error → silent exit 0. Guide: terminal/README.md in the ai-workbench repo
 """
-import glob, json, os, shutil, signal, subprocess, sys
+import glob, json, os, shutil, signal, subprocess, sys, time
 
 ZELLIJ = os.environ.get("ZELLIJ_BIN") or shutil.which("zellij") or os.path.expanduser("~/.local/bin/zellij")
 NOTIFY = os.environ.get("NOTIFY_BIN", "notify-send")
 CONF = os.path.expanduser(os.environ.get("TAB_STATUS_CONF", "~/.config/claude-tab-status.conf"))
-DEFAULT = {"work": "🔨", "wait": "✋", "idle": "💤"}
+DEFAULT = {"work": "🔨", "wait": "✋", "idle": "💤", "other": "⏳"}
 TEXT = {"waiting": "waiting for you", "permission": "permission", "question": "question", "go": "Go to"}   # defaults (28.11); custom ones — in CONF
 
 
@@ -40,7 +40,7 @@ def marks():
 
 
 M = marks()
-MARK, WORK, IDLE = M["wait"], M["work"], M["idle"]
+MARK, WORK, IDLE, OTHER = M["wait"], M["work"], M["idle"], M["other"]
 WAIT_TYPES = {"permission_prompt", "elicitation_dialog"}
 STATE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "claude-tab-mark")
 
@@ -99,6 +99,20 @@ def main():
         want_st = "work"
     else:                                            # Stop, SessionStart and the rest — idle
         want_st = ""
+    # ⏳ — the session declared it waits for someone else (`aiw wait`). Shown from the end of the turn that declared it;
+    # anything that comes in after that turn (a prompt, a tool call of a new turn, a whole new turn) clears it.
+    otherf = flag + ".other"
+    other = read_json(otherf)
+    if other:
+        if kind == "Stop":
+            if other.get("open"):
+                other["open"] = False
+                write_json(otherf, other)
+                want_st = "other"
+            else:
+                os.remove(otherf)                    # a whole turn passed since the wait was shown — something came in
+        elif not other.get("open") and kind in ("UserPromptSubmit", "PostToolUse", "PreToolUse", "Notification"):
+            os.remove(otherf)
     try:
         cur_st = open(stf).read().strip()
     except OSError:
@@ -120,7 +134,7 @@ def main():
         return
     out = subprocess.run([ZELLIJ, "action", "list-panes", "-a", "-j"],
                          capture_output=True, text=True, timeout=5).stdout
-    want = {"wait": MARK, "work": WORK}.get(want_st, IDLE) + name
+    want = {"wait": MARK, "work": WORK, "other": OTHER}.get(want_st, IDLE) + name
     for p in json.loads(out):
         if not p.get("is_plugin") and str(p.get("id")) == pane:
             if p.get("tab_name") != want:
@@ -185,7 +199,80 @@ def on_click(pane, title, body):
                 f" zellij={z.returncode if z else '-'}:{(z.stderr.strip()[:80] if z else '')!r}\n")
 
 
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(path, data):
+    os.makedirs(STATE, exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(path + ".tmp", path)
+
+
+def sessions_by_id():
+    out = {}
+    for f in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
+        d = read_json(f) or {}
+        if d.get("sessionId"):
+            out[d["sessionId"]] = d.get("name") or "?"
+    return out
+
+
+def cmd_wait(args):
+    """`aiw wait "<who>: <what>"` from inside a Claude session (its Bash tool): ⏳ on the tab from the end of this turn
+    until anything comes in. `aiw wait --clear` — drop it. Exit 2 — not inside a Zellij pane of a Claude session."""
+    pane, sid = os.environ.get("ZELLIJ_PANE_ID"), os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not pane or not sid:
+        print("aiw wait: run it from a Claude session inside Zellij (ZELLIJ_PANE_ID and CLAUDE_CODE_SESSION_ID are needed)",
+              file=sys.stderr)
+        return 2
+    path = os.path.join(STATE, pane + ".other")
+    if args[:1] == ["--clear"]:
+        if os.path.exists(path):
+            os.remove(path)
+        print("aiw wait: cleared")
+        return 0
+    what = " ".join(args).strip()
+    if not what:
+        print('aiw wait "<who>: <what>"  |  aiw wait --clear', file=sys.stderr)
+        return 2
+    write_json(path, {"sid": sid, "what": what, "since": time.time(), "open": True})
+    print(f"aiw wait: {OTHER.strip() or '(no icon)'} from the end of this turn — {what}")
+    return 0
+
+
+def cmd_waits():
+    """`aiw waits` — who waits for whom: session, what, for how long. Waits of sessions that are gone are dropped."""
+    names, rows = sessions_by_id(), []
+    for path in glob.glob(os.path.join(STATE, "*.other")):
+        d = read_json(path)
+        if not d:
+            continue
+        if d.get("sid") not in names:
+            os.remove(path)
+            continue
+        age = int(time.time() - d.get("since", time.time()))
+        rows.append((age, names[d["sid"]], d.get("what", ""), d.get("open")))
+    if not rows:
+        print("aiw waits: nobody waits")
+        return 0
+    for age, name, what, open_ in sorted(rows, reverse=True):
+        h, m = divmod(age // 60, 60)
+        took = f"{h} h {m:02d} min" if h else f"{m} min"
+        print(f"{OTHER}{name:24} {took:>12}  {what}" + ("   (declared, the turn is still running)" if open_ else ""))
+    return 0
+
+
 try:
+    if sys.argv[1:2] == ["--wait"]:
+        sys.exit(cmd_wait(sys.argv[2:]))
+    if sys.argv[1:2] == ["--waits"]:
+        sys.exit(cmd_waits())
     if sys.argv[1:2] == ["--on-click"]:
         on_click(*sys.argv[2:5])
     else:
