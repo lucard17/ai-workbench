@@ -9,9 +9,10 @@ Wired in ~/.claude/settings.json for SessionStart, UserPromptSubmit, Stop (name)
 with the session name; UserPromptSubmit, PostToolUse and Stop clear it. idle_prompt («waiting for your input» after 60 s
 of silence) is NOT a mark: a finished turn is not a question (decided 22.11). Claude's own notifications are
 off (preferredNotifChannel=notifications_disabled) — this hook sends the only one. `aiw save` strips the mark.
-Click on the notification (the «Go to» button or the body; texts — in CONF) brings the session to the screen: the desktop-entry hint makes GNOME
-raise Ghostty (FocusApp over D-Bus is not allowed to scripts), and a detached waiter (`--on-click`) switches zellij to
-this pane (`focus-pane-id`). Answered before the click — the waiter is killed, a stale notification leads nowhere.
+Click on the notification (the «Go to» button or the body; texts — in CONF) switches zellij to this pane: a detached waiter
+(`--on-click`) runs `go-to-tab` + `focus-pane-id`. The Ghostty window is NOT raised: the desktop-entry hint (until 28.11)
+made GNOME "launch" Ghostty on click — a busy spinner and usually the wrong window; raising the right window needs a Shell
+extension (FocusApp over D-Bus is not allowed to scripts). Answered before the click — the waiter is killed, a stale notification leads nowhere.
 PostToolUse fires on every tool call: without a mark (state file $XDG_RUNTIME_DIR/claude-tab-mark/<pane>) it returns
 before touching zellij.
 Does nothing outside Zellij, for unnamed conversations (incl. Claude's auto "derived" names), or when the tab already has the name.
@@ -165,7 +166,8 @@ def notify_wait(title, body):
     gi.require_version("Gio", "2.0")
     from gi.repository import Gio, GLib
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-    hints = {"desktop-entry": GLib.Variant("s", "com.mitchellh.ghostty"), "urgency": GLib.Variant("y", 1)}
+    # no desktop-entry hint: with it GNOME "launches" Ghostty on click — a busy spinner and a random Ghostty window (28.11)
+    hints = {"urgency": GLib.Variant("y", 1)}
     nid = bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
                         "Notify", GLib.Variant("(susssasa{sv}i)", ("Claude Code", 0, "", title, body, ["default", M["go"]], hints, -1)),
                         GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, -1, None).unpack()[0]
@@ -183,7 +185,7 @@ def notify_wait(title, body):
 
 
 def on_click(pane, title, body):
-    """Waits for a click on the notification; on click — zellij to the session's pane (GNOME raises the Ghostty window via desktop-entry)."""
+    """Waits for a click on the notification; on click — zellij to the session's pane (the window itself is not raised)."""
     act = notify_wait(title, body)
     z = None
     if act == "default":

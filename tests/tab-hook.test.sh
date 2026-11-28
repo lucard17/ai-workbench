@@ -48,7 +48,7 @@ echo "Tab #1" > "$T/tab"; rm -f "$T/.claude/sessions/2.json"
 h '{"session_id":"S1","hook_event_name":"PreToolUse","tool_name":"AskUserQuestion"}'; sleep 0.5
 grep -q 'action focus-pane-id terminal_7' "$T/zellij.calls"; ok $? 0 "click → focus-pane-id of own pane"
 grep -q 'action go-to-tab 3' "$T/zellij.calls"; ok $? 0 "click → tab first (position 2 → go-to-tab 3)"
-grep -q '"desktop-entry": GLib.Variant("s", "com.mitchellh.ghostty")' "$here/aiw-tab-hook"; ok $? 0 "notification is bound to Ghostty (GNOME raises the window; D-Bus — only live)"
+! grep -q '"desktop-entry": GLib' "$here/aiw-tab-hook"; ok $? 0 "notification is not bound to an app (desktop-entry made GNOME spin a launch and raise a random Ghostty, 28.11)"
 h '{"session_id":"S1","hook_event_name":"Stop"}'; rm "$T/click"; touch "$T/hold"; : > "$T/zellij.calls"
 h '{"session_id":"S1","hook_event_name":"PreToolUse","tool_name":"AskUserQuestion"}'
 pid=$(cat "$T/run/claude-tab-mark/7"); kill -0 "$pid" 2>/dev/null; ok $? 0 "no click — the process waits"
