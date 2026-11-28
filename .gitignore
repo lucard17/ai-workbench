@@ -2,7 +2,7 @@ __pycache__/
 nginx/projects.d/*.conf
 nginx/html/index.html
 
-# private parts live in ../workbench-private (symlinks keep old paths working)
+# local-only parts (symlinks to a private repo next to this one)
 /nginx
 /chat-tunnel
 /browser-router
