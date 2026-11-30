@@ -20,6 +20,7 @@ HOW.
 
   aiw window [NAME…]     open these windows (none — all from windows.conf)
   aiw window --list      the windows and their sessions
+  aiw window --titles    set the tab titles of the windows already open (session names)
   aiw attach-next        Ghostty's `command`: attach the next queued session (or a new one)
 Rollback: put `command = /usr/bin/env CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 zellij` back into the Ghostty config.
 """
@@ -143,11 +144,29 @@ def open_window(name, sessions):
     return 0
 
 
+def nudge_title(session):
+    """Zellij sends the window title only when a pane title changes — an attach sends none, and Ghostty shows
+    «ghostty». Rename each client's focused terminal pane to the session name and undo it: the title becomes
+    <session>, the pane keeps its name. One shot per attach (no polling: every CLI call leaked memory in the
+    bars plugin of Zellij 0.46.0)."""
+    r = subprocess.run(["zellij", "-s", session, "action", "list-clients"], capture_output=True, text=True)
+    for line in r.stdout.splitlines()[1:]:
+        w = line.split()
+        if len(w) >= 2 and w[1].startswith("terminal_"):
+            subprocess.run(["zellij", "-s", session, "action", "rename-pane", "-p", w[1], session], capture_output=True)
+            subprocess.run(["zellij", "-s", session, "action", "undo-rename-pane", "-p", w[1]], capture_output=True)
+
+
 def attach_next():
     name = queue_pop()
     if not name:
         name = time.strftime("s-%H%M%S")
     ensure_server(name)
+    if os.fork() == 0:  # after the attach below has connected: set the window title once
+        os.setsid()
+        time.sleep(1.5)
+        nudge_title(name)
+        os._exit(0)
     os.execvpe("zellij", ["zellij", "attach", name], clean_env())
 
 
@@ -156,6 +175,11 @@ def main(argv):
         attach_next()
     argv = argv[1:] if argv[:1] == ["window"] else argv
     ws = windows()
+    if argv[:1] == ["--titles"]:  # set the titles of windows already open
+        for _, ss in ws:
+            for x in ss:
+                nudge_title(x)
+        return 0
     if argv[:1] == ["--list"]:
         for n, s in ws:
             print(f"{n}: {' '.join(s)}")
