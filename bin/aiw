@@ -32,12 +32,20 @@ case "$cmd" in
   waits)             exec python3 "$lib/aiw-tab-hook" --waits ;;
   public-check)      exec "$lib/aiw-public-check" "$@" ;;
   open)              [ $# -gt 0 ] || { echo "aiw open SESSION… — a Ghostty window attached to each Zellij session" >&2; exit 2; }
+                     # Zellij/Claude variables are dropped so an attach from inside Zellij does not refuse or nest
+                     clean=(env -u ZELLIJ -u ZELLIJ_SESSION_NAME -u ZELLIJ_PANE_ID -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID -u CLAUDE_CODE_CHILD_SESSION)
                      for s in "$@"; do
-                       # detached from this shell: a window must outlive the terminal (or the Claude session) that opened it;
-                       # Zellij/Claude variables are dropped so an attach from inside Zellij does not refuse or nest
-                       systemd-run --user --collect -q env -u ZELLIJ -u ZELLIJ_SESSION_NAME -u ZELLIJ_PANE_ID \
-                         -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID -u CLAUDE_CODE_CHILD_SESSION \
-                         ghostty -e /usr/bin/env CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 zellij attach -c "$s" \
+                       # The session server gets its OWN user unit (zellij-<session>): a server born inside the window's
+                       # unit dies — with every Claude in it — when that window is closed (systemd stops the unit's cgroup).
+                       if ! zellij list-sessions -n -s 2>/dev/null | grep -qxF "$s" || zellij list-sessions -n 2>/dev/null | grep -F "$s " | grep -q EXITED; then
+                         systemd-run --user --collect -q --unit "zellij-$(systemd-escape "$s")" -p RemainAfterExit=yes \
+                           "${clean[@]}" CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 zellij attach -b -c "$s" \
+                           || { echo "aiw open: $s — session did not start" >&2; continue; }
+                         sleep 1
+                       fi
+                       # the window: only a client lives in its unit — closing it detaches, the session keeps running
+                       systemd-run --user --collect -q "${clean[@]}" \
+                         ghostty -e /usr/bin/env CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 zellij attach "$s" \
                          || echo "aiw open: $s — window did not start" >&2
                      done ;;
   title-watch)       exec python3 "$lib/aiw-title-watch" "$@" ;;
