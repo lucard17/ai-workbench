@@ -59,7 +59,7 @@ def one_pass(seen):
     for s in live:
         cur = clients(s)
         for cid, pane in cur.items():
-            if cid not in seen.get(s, {}) and pane and pane != "N/A":
+            if cid not in seen.get(s, {}) and pane.startswith("terminal_"):  # never rename a plugin pane (bars)
                 nudge(s, pane)
         seen[s] = cur
 
