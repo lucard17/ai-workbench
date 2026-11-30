@@ -39,7 +39,8 @@ case "$cmd" in
                        # unit dies — with every Claude in it — when that window is closed (systemd stops the unit's cgroup).
                        # A unit has no terminal: TERM/COLORTERM are set by hand, panes inherit them (no colours otherwise).
                        if ! zellij list-sessions -n -s 2>/dev/null | grep -qxF "$s" || zellij list-sessions -n 2>/dev/null | grep -F "$s " | grep -q EXITED; then
-                         systemd-run --user --collect -q --unit "zellij-$(systemd-escape "$s")" -p RemainAfterExit=yes \
+                         u="zellij-$(systemd-escape "$s")"; systemctl --user stop "$u.service" 2>/dev/null   # a unit left from a killed session
+                         systemd-run --user --collect -q --unit "$u" -p RemainAfterExit=yes \
                            "${clean[@]}" CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 TERM=xterm-ghostty COLORTERM=truecolor zellij attach -b -c "$s" \
                            || { echo "aiw open: $s — session did not start" >&2; continue; }
                          sleep 1
