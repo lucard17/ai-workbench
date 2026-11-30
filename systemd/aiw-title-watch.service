@@ -1,0 +1,11 @@
+[Unit]
+Description=aiw: window title = Zellij session name after attach / session switch (ai-workbench)
+
+[Service]
+ExecStart=%h/.local/bin/aiw title-watch
+Restart=on-failure
+RestartSec=5
+MemoryMax=64M
+
+[Install]
+WantedBy=default.target

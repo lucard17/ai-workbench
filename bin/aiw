@@ -12,6 +12,7 @@
 #   aiw waits                who waits for whom, what and for how long
 #   aiw tab-hook             the Claude Code hook (tab name + 🔨/✋/💤 status); wired in ~/.claude/settings.json
 #   aiw public-check [--staged|--history]   nothing personal in this repo (see lib/aiw-public-check)
+#   aiw title-watch [--once]  window title = Zellij session name after attach / session switch (lib/aiw-title-watch)
 #
 # Called as `restore` (a symlink named so) it is `aiw restore`; as `cws` — the old name, `cws save` = `aiw save`.
 # How Claude is started by `aiw tab`: $AIW_CLAUDE (default `claude`), e.g. AIW_CLAUDE="claude --model opus".
@@ -29,6 +30,7 @@ case "$cmd" in
   wait)              exec python3 "$lib/aiw-tab-hook" --wait "$@" ;;
   waits)             exec python3 "$lib/aiw-tab-hook" --waits ;;
   public-check)      exec "$lib/aiw-public-check" "$@" ;;
-  help|-h|--help)    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//' ;;
+  title-watch)       exec python3 "$lib/aiw-title-watch" "$@" ;;
+  help|-h|--help)    sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' ;;
   *)                 echo "aiw: unknown command '$cmd' — aiw help" >&2; exit 2 ;;
 esac

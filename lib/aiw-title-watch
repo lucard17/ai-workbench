@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""aiw title-watch — keep the terminal window title equal to the Zellij session name after an attach or a session switch.
+
+WHY. Zellij writes `<session> | <pane title>` into the outer terminal's title only when a pane title changes. Inside
+the workbench pane titles never change (the shell prompt and Claude Code no longer set them), so a client that attaches
+— `zellij attach X`, or a pick in the Session Manager — gets no title at all: Ghostty keeps showing the command
+(`/usr/bin/env`) or the name of the session the tab started in (`triangular-ukulele | Session Manager`).
+
+HOW. Every 2 s: for each running session, `zellij action list-clients`. A client id not seen before = a new attach →
+rename that client's focused pane to the session name and undo it right away (`rename-pane -p` + `undo-rename-pane -p`):
+two title writes, the last one is `<session>`. The pane keeps its previous name. Seen ids are forgotten when the client
+leaves. The first pass after start treats every client as new (one blink of each window title).
+
+  aiw title-watch [--once]     loop (systemd/aiw-title-watch.service); --once — one pass, for tests
+Rollback: `systemctl --user disable --now aiw-title-watch`; Ctrl+Shift+R still sets a title by hand.
+"""
+import subprocess
+import sys
+import time
+
+INTERVAL = 2.0
+
+
+def run(*args, timeout=5):
+    try:
+        return subprocess.run(["zellij", *args], capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def sessions():
+    out = []
+    for line in run("list-sessions", "-n").splitlines():
+        if line.strip() and "EXITED" not in line:
+            out.append(line.split()[0])
+    return out
+
+
+def clients(session):
+    """{client id: focused pane id}"""
+    res = {}
+    for line in run("-s", session, "action", "list-clients").splitlines()[1:]:
+        w = line.split()
+        if len(w) >= 2 and w[0].isdigit():
+            res[w[0]] = w[1]
+    return res
+
+
+def nudge(session, pane):
+    run("-s", session, "action", "rename-pane", "-p", pane, session)
+    run("-s", session, "action", "undo-rename-pane", "-p", pane)
+
+
+def one_pass(seen):
+    live = set(sessions())
+    for s in list(seen):
+        if s not in live:
+            del seen[s]
+    for s in live:
+        cur = clients(s)
+        for cid, pane in cur.items():
+            if cid not in seen.get(s, {}) and pane and pane != "N/A":
+                nudge(s, pane)
+        seen[s] = cur
+
+
+def main(argv):
+    seen = {}
+    if "--once" in argv:
+        one_pass(seen)
+        return 0
+    while True:
+        one_pass(seen)
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
