@@ -12,6 +12,7 @@
 #   aiw waits                who waits for whom, what and for how long
 #   aiw tab-hook             the Claude Code hook (tab name + 🔨/✋/💤 status); wired in ~/.claude/settings.json
 #   aiw public-check [--staged|--history]   nothing personal in this repo (see lib/aiw-public-check)
+#   aiw open SESSION…        a Ghostty window per Zellij session, attached (created if missing) — e.g. two side by side
 #   aiw title-watch [--once]  window title = Zellij session name after attach / session switch (lib/aiw-title-watch)
 #
 # Called as `restore` (a symlink named so) it is `aiw restore`; as `cws` — the old name, `cws save` = `aiw save`.
@@ -30,7 +31,16 @@ case "$cmd" in
   wait)              exec python3 "$lib/aiw-tab-hook" --wait "$@" ;;
   waits)             exec python3 "$lib/aiw-tab-hook" --waits ;;
   public-check)      exec "$lib/aiw-public-check" "$@" ;;
+  open)              [ $# -gt 0 ] || { echo "aiw open SESSION… — a Ghostty window attached to each Zellij session" >&2; exit 2; }
+                     for s in "$@"; do
+                       # detached from this shell: a window must outlive the terminal (or the Claude session) that opened it;
+                       # Zellij/Claude variables are dropped so an attach from inside Zellij does not refuse or nest
+                       systemd-run --user --collect -q env -u ZELLIJ -u ZELLIJ_SESSION_NAME -u ZELLIJ_PANE_ID \
+                         -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID -u CLAUDE_CODE_CHILD_SESSION \
+                         ghostty -e /usr/bin/env CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 zellij attach -c "$s" \
+                         || echo "aiw open: $s — window did not start" >&2
+                     done ;;
   title-watch)       exec python3 "$lib/aiw-title-watch" "$@" ;;
-  help|-h|--help)    sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' ;;
+  help|-h|--help)    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
   *)                 echo "aiw: unknown command '$cmd' — aiw help" >&2; exit 2 ;;
 esac
