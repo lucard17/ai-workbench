@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""aiw window — named Ghostty windows, each with a set of tabs, each tab attached to its own Zellij session.
+
+WHY. One Ghostty window per Zellij session (`aiw open`) gives many windows nobody can tell apart; Ghostty itself cannot
+open a window with given tabs from the command line. Here a window is a NAME and a list of sessions:
+
+    ~/.config/ai-workbench/windows.conf        (example: windows.conf.example)
+    window1: bots agents
+    window2: work review notes
+
+HOW.
+- `aiw window NAME` writes the sessions into a queue ($XDG_RUNTIME_DIR/aiw/attach-queue), asks the running Ghostty
+  (D-Bus app `com.mitchellh.ghostty`, single instance) for a new window and then for N-1 new tabs in it. Every new
+  surface runs Ghostty's `command` — `aiw attach-next` — which takes the next name from the queue and attaches to it.
+  With an empty queue (`Ctrl+Shift+T`, a new window by hand) it starts a fresh session, as plain `zellij` did.
+- Every Zellij server gets its own user unit `zellij-<session>` before anything attaches: a server born inside the
+  Ghostty process's cgroup dies with Ghostty (and every Claude in it) — the reason `aiw open` was fixed on 30.11.
+- All windows live in one Ghostty app, so a tab can be dragged from window to window.
+- Ghostty shows the active tab's title as the window title; the window NAME is for opening and restoring.
+
+  aiw window [NAME…]     open these windows (none — all from windows.conf)
+  aiw window --list      the windows and their sessions
+  aiw attach-next        Ghostty's `command`: attach the next queued session (or a new one)
+Rollback: put `command = /usr/bin/env CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 zellij` back into the Ghostty config.
+"""
+import fcntl
+import os
+import re
+import subprocess
+import sys
+import time
+
+CONF = os.path.expanduser(os.environ.get("AIW_WINDOWS", "~/.config/ai-workbench/windows.conf"))
+RUN = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "aiw")
+QUEUE = os.path.join(RUN, "attach-queue")
+APP, ROOT = "com.mitchellh.ghostty", "/com/mitchellh/ghostty"
+CLEAN = ["ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID",
+         "CLAUDE_CODE_CHILD_SESSION"]
+
+
+def windows():
+    out = []
+    try:
+        for line in open(CONF, encoding="utf-8"):
+            line = line.split("#", 1)[0].strip()
+            if ":" in line:
+                name, _, rest = line.partition(":")
+                out.append((name.strip(), rest.split()))
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def clean_env():
+    e = {k: v for k, v in os.environ.items() if k not in CLEAN}
+    e["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] = "1"
+    # a user unit has no terminal: without these the panes get no TERM and programs print no colours
+    e.setdefault("TERM", "xterm-ghostty")
+    e.setdefault("COLORTERM", "truecolor")
+    return e
+
+
+def running(session):
+    r = subprocess.run(["zellij", "list-sessions", "-n"], capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        w = line.split()
+        if w and w[0] == session:
+            return "EXITED" not in line
+    return False
+
+
+def ensure_server(session):
+    """The session's server in its own user unit (created if missing; an EXITED one is resurrected there)."""
+    if running(session):
+        return True
+    unit = "zellij-" + subprocess.run(["systemd-escape", session], capture_output=True, text=True).stdout.strip()
+    subprocess.run(["systemctl", "--user", "stop", unit + ".service"], capture_output=True)
+    r = subprocess.run(["systemd-run", "--user", "--collect", "-q", "--unit", unit, "-p", "RemainAfterExit=yes",
+                        "zellij", "attach", "-b", "-c", session], env=clean_env())
+    for _ in range(20):
+        if running(session):
+            return True
+        time.sleep(0.25)
+    return r.returncode == 0 and running(session)
+
+
+def queue_push(names):
+    os.makedirs(RUN, exist_ok=True)
+    with open(QUEUE, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write("".join(n + "\n" for n in names))
+
+
+def queue_pop():
+    try:
+        with open(QUEUE, "r+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            lines = [x for x in f.read().splitlines() if x.strip()]
+            f.seek(0)
+            f.truncate()
+            f.write("".join(x + "\n" for x in lines[1:]))
+            return lines[0].strip() if lines else ""
+    except FileNotFoundError:
+        return ""
+
+
+def gdbus(path, iface_method, *args):
+    return subprocess.run(["gdbus", "call", "--session", "--dest", APP, "--object-path", path, "--method",
+                           iface_method, *args], capture_output=True, text=True)
+
+
+def window_paths():
+    r = subprocess.run(["gdbus", "introspect", "--session", "--dest", APP, "--object-path", ROOT + "/window"],
+                       capture_output=True, text=True)
+    return {int(n) for n in re.findall(r"node (\d+)", r.stdout)}
+
+
+def open_window(name, sessions):
+    sessions = [s for s in sessions if ensure_server(s) or print(f"aiw window: {s} — server did not start",
+                                                                   file=sys.stderr)]
+    if not sessions:
+        return 1
+    before = window_paths()
+    queue_push(sessions)
+    r = gdbus(ROOT, "org.gtk.Actions.Activate", "new-window", "[]", "{}")
+    if r.returncode != 0:
+        print(f"aiw window: Ghostty did not open a window ({r.stderr.strip()[:120]})", file=sys.stderr)
+        return 1
+    new = set()
+    for _ in range(40):
+        new = window_paths() - before
+        if new:
+            break
+        time.sleep(0.25)
+    if not new:
+        print("aiw window: the new window did not appear on D-Bus", file=sys.stderr)
+        return 1
+    wpath = f"{ROOT}/window/{max(new)}"
+    for _ in sessions[1:]:
+        time.sleep(0.6)  # one surface at a time: each pops its own name from the queue
+        gdbus(wpath, "org.gtk.Actions.Activate", "new-tab", "[]", "{}")
+    print(f"{name}: {' '.join(sessions)}")
+    return 0
+
+
+def attach_next():
+    name = queue_pop()
+    if not name:
+        name = time.strftime("s-%H%M%S")
+    ensure_server(name)
+    os.execvpe("zellij", ["zellij", "attach", name], clean_env())
+
+
+def main(argv):
+    if argv[:1] == ["attach-next"]:
+        attach_next()
+    argv = argv[1:] if argv[:1] == ["window"] else argv
+    ws = windows()
+    if argv[:1] == ["--list"]:
+        for n, s in ws:
+            print(f"{n}: {' '.join(s)}")
+        return 0
+    if not ws:
+        print(f"aiw window: no windows in {CONF} (example: windows.conf.example)", file=sys.stderr)
+        return 2
+    want = argv or [n for n, _ in ws]
+    rc = 0
+    for n in want:
+        s = dict(ws).get(n)
+        if s is None:
+            print(f"aiw window: no window «{n}» in {CONF}", file=sys.stderr)
+            rc = 2
+            continue
+        rc |= open_window(n, s)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

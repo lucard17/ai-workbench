@@ -1,0 +1,4 @@
+# aiw window — a named Ghostty window and the Zellij sessions of its tabs, in order
+# copy to ~/.config/ai-workbench/windows.conf
+window1: bots agents
+window2: work review notes

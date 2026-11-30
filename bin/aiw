@@ -13,6 +13,7 @@
 #   aiw tab-hook             the Claude Code hook (tab name + 🔨/✋/💤 status); wired in ~/.claude/settings.json
 #   aiw public-check [--staged|--history]   nothing personal in this repo (see lib/aiw-public-check)
 #   aiw open SESSION…        a Ghostty window per Zellij session, attached (created if missing) — e.g. two side by side
+#   aiw window [NAME…|--list] named Ghostty windows: tabs attached to Zellij sessions (~/.config/ai-workbench/windows.conf)
 #   aiw title-watch [--once]  window title = Zellij session name after attach / session switch (lib/aiw-title-watch)
 #
 # Called as `restore` (a symlink named so) it is `aiw restore`; as `cws` — the old name, `cws save` = `aiw save`.
@@ -50,7 +51,8 @@ case "$cmd" in
                          ghostty -e /usr/bin/env CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 zellij attach "$s" \
                          || echo "aiw open: $s — window did not start" >&2
                      done ;;
+  window|attach-next) exec python3 "$lib/aiw-window" "$cmd" "$@" ;;
   title-watch)       exec python3 "$lib/aiw-title-watch" "$@" ;;
-  help|-h|--help)    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
+  help|-h|--help)    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//' ;;
   *)                 echo "aiw: unknown command '$cmd' — aiw help" >&2; exit 2 ;;
 esac

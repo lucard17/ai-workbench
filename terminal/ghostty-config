@@ -1,6 +1,6 @@
 # Ghostty config (16.11.2026). Guide: terminal/README.md in the ai-workbench repo
 # Every Ghostty window opens a fresh Zellij session (tabs/panes are Zellij's; Ghostty is just the window).
-command = /usr/bin/env CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 zellij
+command = /usr/bin/env CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 aiw attach-next
 font-size = 11
 theme = Dark Modern
 window-decoration = auto
