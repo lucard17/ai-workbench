@@ -76,9 +76,13 @@ def ensure_server(session):
         return True
     unit = "zellij-" + subprocess.run(["systemd-escape", session], capture_output=True, text=True).stdout.strip()
     subprocess.run(["systemctl", "--user", "stop", unit + ".service"], capture_output=True)
+    env = clean_env()
     r = subprocess.run(["systemd-run", "--user", "--collect", "-q", "--unit", unit, "-p", "RemainAfterExit=yes",
                         "-p", "MemoryMax=" + os.environ.get("AIW_SESSION_MEMORY_MAX", "12G"), "-p", "MemorySwapMax=0",
-                        "zellij", "attach", "-b", "-c", session], env=clean_env())
+                        # env= below reaches systemd-run only, not the unit: the unit's server (and its panes) need these by hand
+                        "--setenv=TERM=" + env["TERM"], "--setenv=COLORTERM=" + env["COLORTERM"],
+                        "--setenv=CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1",
+                        "zellij", "attach", "-b", "-c", session], env=env)
     for _ in range(20):
         if running(session):
             return True
